@@ -12,6 +12,8 @@ Código: `src/main/java/com/rtz/ordership/mcp/McpController.java`.
 | `resumen_dashboard` | Pedidos y ventas de hoy, semana y mes; cobrado; pendientes y entregas |
 | `listar_pedidos` | Lista pedidos; filtros `estado`, `pago`, `buscar`, `dias`, `limite` |
 | `deudores` | Pedidos entregados sin pagar, con el total adeudado |
+| `perdidas` | Pedidos cancelados agrupados por la nota (`NO RETIRÓ`, `NO PAGÓ`, `DEVUELTO` o sin nota), con cantidades y montos |
+| `pedidos_por_ciudad` | Pedidos por ciudad: total, entregados, pagados y cancelados |
 
 ## Activarlo en Railway
 

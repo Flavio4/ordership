@@ -19,10 +19,12 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 
@@ -106,6 +108,17 @@ public class McpController {
         list.add(tool("deudores",
                 "Pedidos ya entregados que todavía no están pagados (los que le deben a Mara), con total adeudado.",
                 Map.of("type", "object", "properties", Map.of())));
+        list.add(tool("perdidas",
+                "Pedidos CANCELADOS agrupados por lo que Mara escribió en la nota: NO RETIRÓ, NO PAGÓ o DEVUELTO "
+                        + "(y los cancelados sin nota). Devuelve cantidades, montos de venta y cada pedido con su nota, "
+                        + "para calcular cuánto se perdió. Opcional: dias.",
+                Map.of("type", "object", "properties", Map.of(
+                        "dias", Map.of("type", "integer", "description", "Solo pedidos de los últimos N días (por defecto todos)")))));
+        list.add(tool("pedidos_por_ciudad",
+                "Cantidad de pedidos por ciudad: total, entregados, pagados y cancelados, para decidir dónde sumar "
+                        + "entregadores. Opcional: dias (por defecto 90).",
+                Map.of("type", "object", "properties", Map.of(
+                        "dias", Map.of("type", "integer", "description", "Últimos N días (por defecto 90)")))));
         return list;
     }
 
@@ -126,6 +139,8 @@ public class McpController {
                 case "resumen_dashboard" -> dashboardText();
                 case "listar_pedidos" -> ordersText(args);
                 case "deudores" -> debtorsText();
+                case "perdidas" -> lossesText(args);
+                case "pedidos_por_ciudad" -> citiesText(args);
                 default -> throw new IllegalArgumentException("Herramienta desconocida: " + name);
             };
             return content(text, false);
@@ -226,11 +241,113 @@ public class McpController {
         return sb.toString();
     }
 
+    private record Fetched(List<OrderResponse> orders, boolean partial) {
+    }
+
+    private Fetched fetchAll(OrderStatus status, LocalDate from) {
+        List<OrderResponse> all = new ArrayList<>();
+        int page = 0;
+        long totalPages;
+        do {
+            Page<OrderResponse> p = orderService.getAllOrders(status, null, null, null, null, false, false, from,
+                    null, null, false, PageRequest.of(page, MAX_LIMIT, Sort.by(Sort.Direction.DESC, "createdAt")));
+            totalPages = p.getTotalPages();
+            all.addAll(p.getContent());
+            page++;
+        } while (page < totalPages && page < DEBTOR_PAGES);
+        return new Fetched(all, page < totalPages);
+    }
+
+    private String lossesText(Map<String, Object> args) {
+        Integer days = args.get("dias") == null ? null : clamp(intArg(args.get("dias"), 365), 1, 3650);
+        LocalDate from = days == null ? null : LocalDate.now().minusDays(days);
+        Fetched fetched = fetchAll(OrderStatus.CANCELLED, from);
+
+        Map<String, List<OrderResponse>> groups = new LinkedHashMap<>();
+        groups.put("DEVUELTO", new ArrayList<>());
+        groups.put("NO PAGÓ", new ArrayList<>());
+        groups.put("NO RETIRÓ", new ArrayList<>());
+        groups.put("SIN NOTA (cancelado sin marcar)", new ArrayList<>());
+        for (OrderResponse o : fetched.orders()) {
+            String note = normalize(o.notes());
+            if (note.contains("DEVUELTO")) {
+                groups.get("DEVUELTO").add(o);
+            } else if (note.contains("NO PAGO")) {
+                groups.get("NO PAGÓ").add(o);
+            } else if (note.contains("NO RETIRO")) {
+                groups.get("NO RETIRÓ").add(o);
+            } else {
+                groups.get("SIN NOTA (cancelado sin marcar)").add(o);
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("Pedidos cancelados: ").append(fetched.orders().size()).append("\n");
+        groups.forEach((label, list) -> {
+            BigDecimal sum = list.stream().map(OrderResponse::amountToCollect).filter(v -> v != null)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            sb.append("\n").append(label).append(": ").append(list.size()).append(" pedidos, venta no cobrada ")
+                    .append(money(sum)).append(" Gs\n");
+            list.forEach(o -> sb.append("  ").append(line(o)).append("\n"));
+        });
+        if (fetched.partial()) {
+            sb.append("\n(Lista parcial: hay más pedidos cancelados antiguos sin revisar.)\n");
+        }
+        return sb.toString();
+    }
+
+    private String citiesText(Map<String, Object> args) {
+        int days = clamp(intArg(args.get("dias"), 90), 1, 3650);
+        Fetched fetched = fetchAll(null, LocalDate.now().minusDays(days));
+
+        Map<String, long[]> stats = new LinkedHashMap<>();
+        for (OrderResponse o : fetched.orders()) {
+            String city = o.addressCity() == null || o.addressCity().isBlank() ? "(sin ciudad)" : o.addressCity().trim();
+            long[] s = stats.computeIfAbsent(city, k -> new long[4]);
+            s[0]++;
+            if (o.status() == OrderStatus.DELIVERED) {
+                s[1]++;
+            }
+            if (o.paymentStatus() == PaymentStatus.PAID) {
+                s[2]++;
+            }
+            if (o.status() == OrderStatus.CANCELLED) {
+                s[3]++;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("Pedidos de los últimos ").append(days).append(" días: ").append(fetched.orders().size()).append("\n");
+        sb.append("ciudad | total | entregados | pagados | cancelados\n");
+        stats.entrySet().stream().sorted((a, b) -> Long.compare(b.getValue()[0], a.getValue()[0]))
+                .forEach(e -> sb.append(e.getKey()).append(" | ").append(e.getValue()[0]).append(" | ")
+                        .append(e.getValue()[1]).append(" | ").append(e.getValue()[2]).append(" | ")
+                        .append(e.getValue()[3]).append("\n"));
+        if (fetched.partial()) {
+            sb.append("(Lista parcial: hay más pedidos antiguos sin revisar.)\n");
+        }
+        return sb.toString();
+    }
+
+    private static String normalize(String text) {
+        if (text == null) {
+            return "";
+        }
+        return Normalizer.normalize(text, Normalizer.Form.NFD).replaceAll("\\p{M}", "").toUpperCase(Locale.ROOT);
+    }
+
     private String line(OrderResponse o) {
         String ref = o.shopifyOrderName() != null ? o.shopifyOrderName() : "P-" + o.orderNumber();
         return ref + " | " + o.customerName() + " | " + o.customerPhone() + " | " + o.addressCity() + " | "
                 + o.status() + " | pago " + o.paymentStatus() + " | " + money(o.amountToCollect()) + " Gs | creado "
-                + o.createdAt();
+                + o.createdAt() + noteSuffix(o);
+    }
+
+    private static String noteSuffix(OrderResponse o) {
+        if (o.notes() == null || o.notes().isBlank()) {
+            return "";
+        }
+        String note = o.notes().replaceAll("\\s+", " ").trim();
+        return " | nota: " + (note.length() > 200 ? note.substring(0, 200) + "…" : note);
     }
 
     // ── Utilidades ───────────────────────────────────────────────────────
